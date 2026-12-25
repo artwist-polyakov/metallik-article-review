@@ -8,7 +8,11 @@ export type References = Map<string,Reference[]>;
 
 export function totals(uses: References, notes: Decisions) {
   const counts = { total: uses.size, keep:0, fix:0, pending:0 };
-  for (const path of uses.keys()) counts[notes.get(path)?.decision ?? "pending"]++;
+  for (const path of uses.keys()) {
+    const vote = notes.get(path)?.decision;
+    if (vote === "keep" || vote === "fix") counts[vote]++;
+    else counts.pending++;
+  }
   return counts;
 }
 

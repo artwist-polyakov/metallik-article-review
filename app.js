@@ -5,8 +5,13 @@ var options = [
 ];
 function totals(uses, notes) {
   const counts = { total: uses.size, keep: 0, fix: 0, pending: 0 };
-  for (const path of uses.keys())
-    counts[notes.get(path)?.decision ?? "pending"]++;
+  for (const path of uses.keys()) {
+    const vote = notes.get(path)?.decision;
+    if (vote === "keep" || vote === "fix")
+      counts[vote]++;
+    else
+      counts.pending++;
+  }
   return counts;
 }
 function report(datasetId, uses, notes) {
@@ -51,6 +56,160 @@ function parseReport(json, datasetId, uses) {
   return result;
 }
 
+// src/selection.ts
+function resolveSelection(files, duplicates) {
+  const hashes = new Map(files.map((file) => [file.path, file.originalSha256]));
+  const groups = new Map;
+  for (const paths of duplicates) {
+    const primary = hashes.get(paths[0]);
+    if (!primary || paths.length < 2)
+      throw Error("Неверная группа повторов");
+    for (const path of paths) {
+      const hash = hashes.get(path);
+      if (!hash || groups.has(hash) && groups.get(hash) !== primary)
+        throw Error("Противоречие в списке повторов");
+      groups.set(hash, primary);
+    }
+  }
+  const photoId = (file) => groups.get(file.originalSha256) ?? file.originalSha256;
+  const replace = new Set(files.filter((file) => file.decision === "fix").map(photoId));
+  return files.map((file) => {
+    if (file.decision !== "keep" && file.decision !== "fix")
+      throw Error("Первый отбор не завершён");
+    const decision = replace.has(photoId(file)) ? "fix" : "keep";
+    return { ...file, initialDecision: file.decision, decision, photoId: photoId(file) };
+  });
+}
+
+// src/approval.ts
+var approvalOptions = [["ok", "ОК", "check"], ["revise", "На доработку", "edit"]];
+
+class Approval {
+  catalog;
+  batch;
+  articles;
+  originals;
+  keys = new Set;
+  key(path) {
+    return this.batch.proposed[path].photo;
+  }
+  constructor(catalog, batch) {
+    this.catalog = catalog;
+    this.batch = batch;
+    const refs = new Map;
+    const selected = new Set(batch.initialFix);
+    const initial = new Map;
+    for (const a of catalog.articles)
+      for (const p of a.pairs) {
+        if (!refs.has(p.path))
+          refs.set(p.path, []);
+        refs.get(p.path).push({ article: a, slot: p.slot });
+        initial.set(p.path, { decision: selected.has(p.path) ? "fix" : "keep", comment: "" });
+      }
+    if (catalog.dataset !== batch.datasetId || batch.initialFix.some((path) => !refs.has(path)) || selected.size !== batch.initialFix.length)
+      throw Error("Неверный список отбора");
+    this.originals = resolveSelection(report(catalog.dataset, refs, initial).files, batch.duplicates);
+    const photosByPath = new Map(this.originals.filter((f) => f.decision === "fix").map((f) => [f.path, f.photoId]));
+    const shown = new Set;
+    this.articles = batch.ids.map((id) => {
+      const a = catalog.articles.find((article) => article.id === id);
+      if (!a)
+        throw Error("Нет статьи " + id);
+      const photos = new Map;
+      for (const p of a.pairs) {
+        if (!batch.proposed[p.path])
+          continue;
+        const v = batch.proposed[p.path];
+        shown.add(p.path);
+        if (!v.photo || v.photo !== photosByPath.get(p.path))
+          throw Error("Неверное соответствие снимка и файла");
+        this.keys.add(v.photo);
+        const pair = { ...p, before: "../" + p.before, after: v.src, newSize: v.size, afterSha256: v.sha256 };
+        const first = photos.get(v.photo);
+        if (first)
+          (first.copies ??= []).push(pair);
+        else
+          photos.set(v.photo, pair);
+      }
+      const pairs = [...photos.values()];
+      if (!pairs.length)
+        throw Error("В статье нет новых изображений");
+      return { ...a, pairs };
+    });
+    if (this.originals.some((row) => this.keys.has(row.photoId) && !shown.has(row.path)))
+      throw Error("Подготовлены не все копии одного снимка");
+    if (shown.size !== Object.keys(batch.proposed).length)
+      throw Error("Не все файлы сопоставлены");
+  }
+  totals(notes, byFile = false) {
+    const keys = byFile ? Object.values(this.batch.proposed).map((v) => v.photo) : [...this.keys];
+    const count = { ok: 0, revise: 0, pending: 0, total: keys.length };
+    for (const key of keys) {
+      const vote = notes.get(key);
+      if (vote?.decision === "ok")
+        count.ok++;
+      else if (vote?.decision === "revise" && vote.comment.trim())
+        count.revise++;
+      else
+        count.pending++;
+    }
+    return count;
+  }
+  export(notes) {
+    const { ok, revise, pending, total: available } = this.totals(notes, true);
+    const total = this.originals.length, fix = this.originals.filter((row) => row.decision === "fix").length;
+    const files = this.originals.map((row) => {
+      const v = this.batch.proposed[row.path];
+      const vote = v ? notes.get(v.photo) : undefined;
+      const comment = vote?.comment ?? "";
+      const status = comment.trim() ? "revise" : vote?.decision === "ok" ? "ok" : null;
+      return { ...row, review: v ? { versionSha256: v.sha256, status, comment: status === "revise" ? comment : "" } : null };
+    });
+    return {
+      schemaVersion: 2,
+      purpose: "review-candidates",
+      datasetId: this.catalog.dataset,
+      exportedAt: new Date().toISOString(),
+      summary: { total, keep: total - fix, fix, waiting: fix - available, available, ok, revise, pending, photos: this.totals(notes) },
+      files
+    };
+  }
+  import(json) {
+    let data;
+    try {
+      data = JSON.parse(json);
+    } catch {
+      throw Error("Не удалось прочитать JSON.");
+    }
+    if (data?.schemaVersion !== 2 || data.purpose !== "review-candidates" || data.datasetId !== this.catalog.dataset)
+      throw Error("Выберите JSON согласования новых изображений.");
+    if (!Array.isArray(data.files) || data.files.length !== this.originals.length)
+      throw Error("Неполный список файлов.");
+    const rows = new Map(data.files.map((row) => [row?.path, row]));
+    const result = new Map;
+    const seen = new Set;
+    for (const original of this.originals) {
+      const row = rows.get(original.path);
+      if (!row || row.originalSha256 !== original.originalSha256 || row.candidateSha256 !== original.candidateSha256 || row.initialDecision !== original.initialDecision || row.photoId !== original.photoId || row.decision !== original.decision || row.comment !== original.comment || JSON.stringify(row.uses) !== JSON.stringify(original.uses))
+        throw Error("Список отличается от исходного отбора.");
+      const v = this.batch.proposed[original.path], item = row.review;
+      if (!v && item === null)
+        continue;
+      if (!v || !item || item.versionSha256 !== v.sha256)
+        throw Error("Набор новых изображений изменился. Проверьте версию отчёта.");
+      if (typeof item.comment !== "string" || item.comment.length > 2000 || ![null, "ok", "revise"].includes(item.status) || (item.status === "revise" ? !item.comment.trim() : item.comment !== ""))
+        throw Error("Ошибка решения или отсутствует комментарий к доработке.");
+      const existing = result.get(v.photo);
+      if (seen.has(v.photo) && (item.status !== (existing?.decision ?? null) || item.comment !== (existing?.comment ?? "")))
+        throw Error("У копий одной фотографии разные решения.");
+      seen.add(v.photo);
+      if (item.status === "ok" || item.status === "revise")
+        result.set(v.photo, { decision: item.status, comment: item.comment });
+    }
+    return result;
+  }
+}
+
 // src/unavailable.json
 var unavailable_default = ["27339", "97993", "98881", "111417", "111418", "111419", "111420", "111421", "111422", "111426", "111427", "111428", "119790", "120424", "179687", "179688", "179905", "179906", "179907", "179908"];
 
@@ -63,6 +222,11 @@ var defaults_default = [
 
 // src/app.ts
 var missing = new Set(unavailable_default);
+var second = document.body.dataset.round === "2";
+var options2 = second ? approvalOptions : options;
+var headingText = second ? "Согласование изображений" : "Проверка изображений";
+var rightLabel = second ? "Новый вариант" : "Вариант SEO";
+var approval;
 var articleLink = (a) => "https://metallik.ru" + a.url;
 var shapes = {
   edit: '<path d="m15 5 4 4M4 20l4.5-.8L21 6.7a2 2 0 0 0 0-2.8l-.9-.9a2 2 0 0 0-2.8 0L4.8 15.5z"/>',
@@ -92,7 +256,9 @@ var esc = (s) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll("
 var normalize = (s) => s.toLowerCase().replaceAll("ё", "е").trim();
 var plural = (n, forms) => n + " " + forms[n % 100 >= 11 && n % 100 <= 14 ? 2 : n % 10 === 1 ? 0 : [2, 3, 4].includes(n % 10) ? 1 : 2];
 var kb = (n) => n < 1048576 ? Math.max(1, Math.round(n / 1024)) + " КБ" : (n / 1048576).toFixed(1).replace(".", ",") + " МБ";
-var label = (p) => p.slot === 0 ? "Обложка" : "В тексте №" + p.slot;
+var keyFor = (p) => approval?.key(p.path) ?? p.path;
+var position = (p) => p.slot === 0 ? "Обложка" : "В тексте №" + p.slot;
+var label = (p) => [p, ...p.copies ?? []].map(position).join(" · ");
 var list = el("list");
 var workspace = el("workspace");
 var cards = el("pairs");
@@ -128,13 +294,13 @@ function readState() {
   try {
     const saved = localStorage.getItem(storageKey);
     if (saved === null) {
-      notes = new Map(defaults_default.filter((path) => uses.has(path)).map((path) => [path, { decision: "fix", comment: "" }]));
+      notes = second ? new Map : new Map(defaults_default.filter((path) => uses.has(path)).map((path) => [path, { decision: "fix", comment: "" }]));
       return;
     }
     const data = JSON.parse(saved);
     const valid = new Map;
     for (const [path, item] of data) {
-      if (uses.has(path) && typeof item.comment === "string" && (item.decision === null || options.some(([key]) => key === item.decision)))
+      if (uses.has(path) && typeof item.comment === "string" && (item.decision === null || options2.some(([key]) => key === item.decision)))
         valid.set(path, item);
     }
     notes = valid;
@@ -150,17 +316,17 @@ function saveState() {
   }
 }
 function saveNote(p, partial) {
-  const note = { decision: null, comment: "", ...notes.get(p.path), ...partial };
+  const note = { decision: null, comment: "", ...notes.get(keyFor(p)), ...partial };
   if (note.decision || note.comment)
-    notes.set(p.path, note);
+    notes.set(keyFor(p), note);
   else
-    notes.delete(p.path);
+    notes.delete(keyFor(p));
   saveState();
 }
-var decision = (p) => notes.get(p.path)?.decision ?? "pending";
+var decision = (p) => notes.get(keyFor(p))?.decision ?? "pending";
 var reviewed = (a) => a.pairs.length > 0 && a.pairs.every((p) => decision(p) !== "pending");
 function filterPair(p) {
-  return filter.value === "comment" ? !!notes.get(p.path)?.comment : decision(p) === filter.value;
+  return filter.value === "comment" ? !!notes.get(keyFor(p))?.comment : decision(p) === filter.value;
 }
 function matchesArticle(a) {
   switch (filter.value) {
@@ -186,35 +352,37 @@ function createRows() {
     rows.set(a, row);
     list.append(row);
     for (const pair of a.pairs) {
-      if (!uses.has(pair.path))
-        uses.set(pair.path, []);
-      uses.get(pair.path).push({ article: a, slot: pair.slot });
+      if (!uses.has(keyFor(pair)))
+        uses.set(keyFor(pair), []);
+      uses.get(keyFor(pair)).push({ article: a, slot: pair.slot });
     }
   }
   list.insertAdjacentHTML("beforeend", '<div class="noRows" id="noRows" hidden>Ничего не найдено<button class="reset">Сбросить фильтры</button></div>');
 }
-function refreshList() {
+function refreshList(editing = false) {
   const query = normalize(search.value);
-  visible = all.filter((a) => matchesArticle(a) && (!query || normalize(a.title + " " + a.id + " " + a.url).includes(query) || a.pairs.some((p) => normalize(p.path).includes(query))));
+  visible = all.filter((a) => (editing && a === current || matchesArticle(a)) && (!query || normalize(a.title + " " + a.id + " " + a.url).includes(query) || a.pairs.some((p) => [p, ...p.copies ?? []].some((file) => normalize(file.path).includes(query)))));
   for (const [a, row] of rows) {
     row.hidden = !visible.includes(a);
     const filled = a.pairs.filter((p) => decision(p) !== "pending").length;
-    const badge = reviewed(a) ? "check" : "";
+    const revision = second && a.pairs.some((p) => decision(p) === "revise");
+    const badge = revision ? "edit" : reviewed(a) ? "check" : "";
     const status = row.querySelector(".status");
     status.className = "status " + badge;
     status.innerHTML = badge ? icon(badge) : (filled ? filled + "/" : "") + a.pairs.length;
-    status.title = "Решений " + filled + " из " + a.pairs.length;
+    status.title = (revision ? "На доработку · " : "") + "Решений " + filled + " из " + a.pairs.length;
   }
   el("count").textContent = String(visible.length);
   el("noRows").hidden = !!visible.length;
   el("filterTitle").textContent = filter.selectedOptions[0].label;
   el("filterTitle").parentElement.classList.toggle("active", filter.value !== "all");
   const progress = document.querySelector("progress");
-  const { pending, total, fix } = totals(uses, notes);
-  el("todo").textContent = "Исправляем " + fix;
+  const sums = approval?.totals(notes) ?? totals(uses, notes);
+  const { pending, total } = sums;
+  el("todo").textContent = "revise" in sums ? "На доработку " + sums.revise : "Исправляем " + sums.fix;
   progress.max = total;
   progress.value = total - pending;
-  progress.parentElement.title = "Уникальные файлы. Для повторов достаточно одного решения.";
+  progress.parentElement.title = "Уникальные изображения. Для повторов достаточно одного решения.";
   el("progress").innerHTML = `<span>Решений </span><b>${progress.value}</b> из ${progress.max}`;
   undecided.disabled = pending === 0;
   if (pending === 0)
@@ -251,7 +419,7 @@ function select(article, slot, keepMenu = false) {
   viewer.close();
   current = article;
   activeSlot = undefined;
-  heading.textContent = "Проверка изображений";
+  heading.textContent = headingText;
   workspace.classList.toggle("noarticle", !current);
   updateControls();
   workspace.scrollTop = 0;
@@ -264,7 +432,7 @@ function select(article, slot, keepMenu = false) {
   const title = el("title");
   title.innerHTML = esc(a.title) + " " + icon("link");
   title.href = articleLink(a);
-  document.title = a.title + " · Проверка изображений";
+  document.title = a.title + " · " + headingText;
   el("meta").textContent = plural(a.pairs.length, ["изображение", "изображения", "изображений"]) + "   ·   ID " + a.id;
   if (missing.has(a.id))
     el("meta").insertAdjacentHTML("beforeend", ' <span class="unavailable">На сайте 404</span>');
@@ -279,7 +447,7 @@ function select(article, slot, keepMenu = false) {
 }
 function refreshSelection() {
   const index = current ? visible.indexOf(current) : 0;
-  refreshList();
+  refreshList(viewer.open);
   if (current && visible.includes(current)) {
     updateControls();
     updateChoices();
@@ -363,7 +531,7 @@ function bySlot(slot) {
 }
 function choiceButtons(p) {
   return `<div class="choices" data-pick="${p.slot}" role="group" aria-label="Решение · ${label(p)}">
-    ${options.map(([key, title, shape], i) => `<button data-choice="${key}" aria-pressed="${decision(p) === key}" title="${title} (${i + 1})">${icon(shape)}${title}</button>`).join("")}
+    ${options2.map(([key, title, shape], i) => `<button data-choice="${key}" aria-pressed="${decision(p) === key}" title="${title} (${i + 1})">${icon(shape)}${title}</button>`).join("")}
   </div>`;
 }
 function updateChoices() {
@@ -374,15 +542,17 @@ function updateChoices() {
     for (const button of group.querySelectorAll("button")) {
       button.setAttribute("aria-pressed", String(decision(p) === button.dataset.choice));
     }
-    const comment = group.closest("article")?.querySelector("textarea");
-    if (comment && comment !== document.activeElement) {
-      comment.value = notes.get(p.path)?.comment ?? "";
-      const btn = el("comment-" + p.slot);
-      btn.classList.toggle("filled", !!comment.value);
-      if (comment.value) {
-        comment.hidden = false;
-        btn.setAttribute("aria-expanded", "true");
-      }
+    const comment = group.closest("article,dialog")?.querySelector("textarea");
+    if (!comment || comment === document.activeElement)
+      continue;
+    comment.value = notes.get(keyFor(p))?.comment ?? "";
+    if (second)
+      continue;
+    const btn = el("comment-" + p.slot);
+    btn.classList.toggle("filled", !!comment.value);
+    if (comment.value) {
+      comment.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
     }
   }
 }
@@ -392,7 +562,15 @@ function choose(slot, value) {
     return;
   if (!viewer.open)
     focusPair(slot);
-  saveNote(p, { decision: decision(p) === value ? null : value });
+  if (value === "revise") {
+    const field = (viewer.open ? viewer : el("pair-" + slot)).querySelector("textarea");
+    field.focus({ preventScroll: true });
+    field.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  if (value === "ok" && notes.get(keyFor(p))?.comment.trim() && !confirm("Подтвердить изображение и убрать замечание?"))
+    return;
+  saveNote(p, { decision: decision(p) === value ? null : value, ...second ? { comment: "" } : {} });
   refreshSelection();
 }
 function nextPending() {
@@ -417,7 +595,7 @@ function nextPending() {
   }
 }
 function photo(p, side) {
-  return `<img class="${side}" width="${p.w}" height="${p.h}" src="${esc(p[side])}" alt="${side === "before" ? "Оригинал" : "Вариант SEO"} · ${label(p)}" loading="lazy" decoding="async" draggable="false">`;
+  return `<img class="${side}" width="${p.w}" height="${p.h}" src="${esc(p[side])}" alt="${side === "before" ? "Оригинал" : rightLabel} · ${label(p)}" loading="lazy" decoding="async" draggable="false">`;
 }
 function curtain(p) {
   return `<div class="curtain" style="--cut:50%">
@@ -425,25 +603,34 @@ function curtain(p) {
     <input type="range" min="0" max="100" value="50" aria-label="Положение шторки, ${label(p)}">
   </div>`;
 }
+function editor(p) {
+  return `<div class="verdict">
+    ${choiceButtons(p)}
+    <textarea data-note="${p.slot}" maxlength="2000" rows="2" placeholder="Что исправить? Введите замечание для доработки" aria-label="Что исправить · ${label(p)}">${esc(notes.get(keyFor(p))?.comment ?? "")}</textarea>
+  </div>`;
+}
 function card(p) {
-  const refs = uses.get(p.path);
-  const comment = notes.get(p.path)?.comment ?? "";
+  const refs = uses.get(keyFor(p));
+  const comment = notes.get(keyFor(p))?.comment ?? "";
   const shared = refs.length > 1 ? `<details class="shared"><summary title="Где ещё встречается файл">${icon("layers")}${plural(refs.length, ["статья", "статьи", "статей"])}</summary>
     <div><small>Одно решение для всех статей</small>${refs.map((r) => `<a href="#${r.article.id}/${r.slot}">${esc(r.article.title)}</a>`).join("")}</div></details>` : "";
   const info = (old) => `<a class="caption" href="${esc(old ? p.before : p.after)}" target="_blank" rel="noopener" title="Открыть исходный файл · ${esc(p.path)}">
-      <b>${old ? "Оригинал" : "Вариант SEO"}</b><span>${kb(old ? p.oldSize : p.newSize)}</span>${icon("link")}</a>`;
+      <b>${old ? "Оригинал" : rightLabel}</b><span>${kb(old ? p.oldSize : p.newSize)}</span>${icon("link")}</a>`;
   return `<article id="pair-${p.slot}" data-slot="${p.slot}" style="--shape:${p.w} / ${p.h}">
     <div class="bar">
       <h3>${icon(p.slot ? "image" : "cover")}${label(p)}</h3>
       <span class="dims" title="${esc(p.path)}">${p.w} × ${p.h} <span>· ${p.path.split(".").pop().toUpperCase()}</span></span>
       ${shared}
-      <div class="actions"><button class="square comment ${comment ? "filled" : ""}" id="comment-${p.slot}" data-comment="${p.slot}" aria-expanded="${!!comment}" title="Комментарий" aria-label="Комментарий">${icon("comment")}</button>
+      <div class="actions">${second ? "" : `<button class="square comment ${comment ? "filled" : ""}" id="comment-${p.slot}" data-comment="${p.slot}" aria-expanded="${!!comment}" title="Комментарий" aria-label="Комментарий">${icon("comment")}</button>`}
       <button class="square" data-view="${split ? "split" : "after"}" aria-label="Увеличить" title="Увеличить">${icon("expand")}</button></div>
     </div>
     ${split ? curtain(p) : `<div class="duo">${["before", "after"].map((s) => `<button class="frame" data-view="${s}" title="Увеличить">${photo(p, s)}</button>`).join("")}</div>`}
     <div class="captions">${info(true)}${info(false)}</div>
-    <div class="decisionLine"><span>Что делаем с оригиналом?</span>${choiceButtons(p)}</div>
-    <textarea data-note="${p.slot}" rows="2" maxlength="2000" aria-label="Комментарий к изображению" placeholder="Что нужно проверить или исправить?" ${comment ? "" : "hidden"}>${esc(comment)}</textarea>
+    ${p.copies?.filter((c) => c.after !== p.after).map((c) => `<div class="copy">${position(c)} · ${c.w} × ${c.h}
+        <a href="${esc(c.before)}" target="_blank" rel="noopener">Оригинал</a>
+        <a href="${esc(c.after)}" target="_blank" rel="noopener">Новый вариант</a></div>`).join("") ?? ""}
+    ${second ? editor(p) : `<div class="decisionLine"><span>Что делаем с оригиналом?</span>${choiceButtons(p)}</div>
+    <textarea data-note="${p.slot}" rows="2" maxlength="2000" aria-label="Комментарий к изображению" placeholder="Что нужно проверить или исправить?" ${comment ? "" : "hidden"}>${esc(comment)}</textarea>`}
   </article>`;
 }
 function changeMode(showSplit) {
@@ -470,7 +657,7 @@ function openViewer(slot, mode) {
     <div class="viewerBar">
       <div class="viewTitle"><strong>${esc(current.title)}</strong><span>${label(p)} · ${p.w} × ${p.h}</span></div>
       <div class="modes" role="group" aria-label="Что показать">
-        ${[["before", "Оригинал"], ["after", "Вариант SEO"], ["split", "Шторка"]].map(([key, name]) => `<button data-view="${key}" aria-pressed="${mode === key}">${name}</button>`).join("")}
+        ${[["before", "Оригинал"], ["after", rightLabel], ["split", "Шторка"]].map(([key, name]) => `<button data-view="${key}" aria-pressed="${mode === key}">${name}</button>`).join("")}
       </div>
       <div class="actions"><a class="square" href="${esc(articleLink(current))}" target="_blank" rel="noopener noreferrer" aria-label="Открыть статью" title="Открыть статью">${icon("link")}</a>
         <button class="square close" aria-label="Закрыть" title="Закрыть (Esc)">${icon("close")}</button>
@@ -478,7 +665,7 @@ function openViewer(slot, mode) {
     </div>
     <div class="large" style="--shape:${p.w} / ${p.h}">${panel}</div>
     <div class="viewerFoot">
-      ${choiceButtons(p)}<div class="pager">
+      ${second ? editor(p) : choiceButtons(p)}<div class="pager">
       <button class="square" data-dir="-1" aria-label="Предыдущее изображение" ${i === 0 ? "disabled" : ""}>${icon("left")}</button>
       <span>${i + 1} из ${current.pairs.length}</span>
       <button class="square" data-dir="1" aria-label="Следующее изображение" ${i === current.pairs.length - 1 ? "disabled" : ""}>${icon("right")}</button>
@@ -490,6 +677,10 @@ function openViewer(slot, mode) {
 }
 function closeViewer() {
   viewer.close();
+  if (current && !matchesArticle(current)) {
+    refreshSelection();
+    return;
+  }
   if (!current)
     return;
   const rect = el("pair-" + viewedSlot).getBoundingClientRect();
@@ -500,9 +691,13 @@ function closeViewer() {
     focusPair(viewedSlot);
 }
 function displayTotals() {
-  const count = totals(uses, notes);
-  el("totals").innerHTML = `<p><strong>${count.total - count.pending} из ${count.total}</strong> файлов с решением</p>
-    <dl>${[...options.map(([key, name]) => [name, count[key]]), ["Без решения", count.pending]].map(([name, num]) => `<div><dt>${name}</dt><dd>${num}</dd></div>`).join("")}</dl>`;
+  const count = approval?.totals(notes) ?? totals(uses, notes);
+  if (approval) {
+    const files = approval.totals(notes, true).total;
+    el("scope").textContent = `В подборке ${count.total} фото для ${plural(files, ["файла", "файлов", "файлов"])}. Решение действует для всех копий снимка. В JSON сохраняются все ${plural(approval.originals.length, ["файл", "файла", "файлов"])} и решения первого этапа.`;
+  }
+  el("totals").innerHTML = `<p><strong>${count.total - count.pending} из ${count.total}</strong> ${second ? "фото" : "файлов"} с решением</p>
+    <dl>${[...options2.map(([key, name]) => [name, count[key]]), ["Без решения", count.pending]].map(([name, num]) => `<div><dt>${name}</dt><dd>${num}</dd></div>`).join("")}</dl>`;
 }
 function installReport() {
   const input = el("jsonFile"), message = el("reportMessage");
@@ -513,16 +708,16 @@ function installReport() {
     summary.showModal();
   };
   el("save").onclick = () => {
-    const data = report(dataset, uses, notes);
+    const data = approval?.export(notes) ?? report(dataset, uses, notes);
     const file = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(file);
-    link.download = "metallik-" + (data.summary.pending ? "draft-" : "review-") + data.exportedAt.slice(0, 19).replaceAll(":", "-") + ".json";
+    link.download = (second ? "metallik-approval-" : "metallik-") + (data.summary.pending ? "draft-" : "review-") + data.exportedAt.slice(0, 19).replaceAll(":", "-") + ".json";
     document.body.append(link);
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-    message.textContent = data.summary.pending ? "Скачивается промежуточный файл. Его можно загрузить позже." : "Скачивается итоговый JSON. Передайте этот файл тому, кто будет готовить новые изображения.";
+    message.textContent = data.summary.pending ? "Скачивается промежуточный файл. Его можно загрузить позже." : "JSON с результатами проверки скачивается. Передайте файл координатору.";
   };
   el("load").onclick = () => input.click();
   input.onchange = async () => {
@@ -533,8 +728,9 @@ function installReport() {
     try {
       if (file.size > 8000000)
         throw Error("Слишком большой файл. Выберите JSON из этого сравнения.");
-      const imported = parseReport(await file.text(), dataset, uses);
-      const n = totals(uses, imported);
+      const content = await file.text();
+      const imported = approval?.import(content) ?? parseReport(content, dataset, uses);
+      const n = approval?.totals(imported) ?? totals(uses, imported);
       if (notes.size && !confirm(`Заменить все текущие отметки и комментарии данными из файла? В нём решений ${n.total - n.pending} из ${n.total}.`))
         return;
       notes = imported;
@@ -555,7 +751,7 @@ function installControls() {
   workspace.onscroll = () => {
     if (activeSlot !== undefined && Math.abs(activeScroll - workspace.scrollTop) > 2 && !viewer.open)
       focusPair();
-    heading.textContent = current && workspace.scrollTop > el("meta").offsetTop - workspace.offsetTop ? current.title : "Проверка изображений";
+    heading.textContent = current && workspace.scrollTop > el("meta").offsetTop - workspace.offsetTop ? current.title : headingText;
   };
   filter.onchange = applyFilters;
   search.oninput = applyFilters;
@@ -629,8 +825,16 @@ function installControls() {
       const slot = Number(e.target.dataset.note);
       const p = bySlot(slot);
       if (p) {
-        saveNote(p, { comment: e.target.value });
-        el("comment-" + slot).classList.toggle("filled", !!e.target.value);
+        const comment = e.target.value;
+        if (second) {
+          saveNote(p, { comment, decision: comment.trim() ? "revise" : null });
+          refreshList(true);
+          updateControls();
+          updateChoices();
+        } else {
+          saveNote(p, { comment });
+          el("comment-" + slot).classList.toggle("filled", !!comment);
+        }
       }
       return;
     }
@@ -668,7 +872,7 @@ function installControls() {
     } else if (e.code === "KeyN" && !viewer.open && !e.repeat)
       undecided.click();
     else if (/^[12]$/.test(e.key) && !e.repeat)
-      choose(nearest(), options[Number(e.key) - 1][0]);
+      choose(nearest(), options2[Number(e.key) - 1][0]);
     else if (e.code === "KeyS" && !e.repeat) {
       if (viewer.open)
         openViewer(viewedSlot, viewMode === "split" ? "after" : "split");
@@ -697,13 +901,23 @@ async function init() {
       image.alt = "Не удалось загрузить изображение";
     }
   }, true);
-  const result = await fetch("catalog.json");
+  const result = await fetch(second ? "../catalog.json" : "catalog.json");
   if (!result.ok)
     throw Error("Ошибка чтения каталога");
   const catalog = await result.json();
   all = catalog.articles;
   dataset = catalog.dataset;
   storageKey = "metallik:originals:v1:" + dataset;
+  if (second) {
+    const response = await fetch("batch.json");
+    if (!response.ok)
+      throw Error("Не удалось загрузить список новых версий.");
+    approval = new Approval(catalog, await response.json());
+    all = approval.articles;
+    const versions = all.flatMap((a) => a.pairs.flatMap((p) => [p, ...p.copies ?? []].map((file) => keyFor(file) + ":" + file.afterSha256))).sort().join(",");
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(versions));
+    storageKey = "metallik:approval:v2:" + dataset + ":" + Array.from(new Uint8Array(hash)).join("-");
+  }
   createRows();
   readState();
   installReport();

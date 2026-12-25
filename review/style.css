@@ -1,0 +1,52 @@
+.verdict {
+  display:grid;
+  grid-template-columns:auto minmax(0,1fr);
+  align-items:center;
+  gap:14px;
+  padding:14px 0;
+  border-top:1px solid var(--line);
+}
+.verdict textarea { display:block; margin:0; min-height:48px; height:48px; max-height:180px; padding:13px 12px; line-height:20px; background:white }
+.verdict textarea:focus { border-color:#5789ee; outline:3px solid #e1edff }
+.verdict .choices { grid-template-columns:86px 156px; width:auto; max-width:none }
+.verdict .choices button { height:46px }
+.choices button[data-choice=ok] { --tone:#137a5d; --wash:#e8f8f0 }
+.choices button[data-choice=revise] { --tone:#a85407; --wash:#fff4de }
+.status.edit, .row[aria-current=true] .status.edit { background:#fff1d7; color:#a85407 }
+.viewerFoot .verdict { flex:1; padding:0; border:0 }
+.viewerFoot textarea { max-height:16vh }
+.copy { display:flex; flex-wrap:wrap; gap:10px; color:var(--muted); font-size:13px; padding-bottom:14px }
+.copy a { color:var(--blue) }
+.copy a:hover { text-decoration:underline }
+@media(max-width:1120px) {
+  .verdict textarea { height:60px; padding:9px 12px }
+  .verdict .choices { grid-template-columns:74px 140px }
+}
+@media(max-width:800px) {
+  .verdict { grid-template-columns:1fr; gap:9px }
+  .verdict .choices { grid-template-columns:1fr 1.6fr }
+  .verdict .choices button { height:40px }
+  .verdict textarea { font-size:16px; resize:none }
+  .viewerFoot { flex-direction:column; gap:6px }
+  .viewerFoot .verdict { width:100% }
+  .viewerFoot .pager { display:none }
+  .bar { gap:7px }
+  .dims { padding-left:7px; font-size:12px }
+  .caption span { display:none }
+}
+@media(max-width:480px) {
+  .bar h3 { font-size:13px; gap:4px }
+  .bar h3 svg, .dims span { display:none }
+  .caption b { font-size:12px }
+}
+@media(max-width:365px) {
+  .dims { display:none }
+}
+@media(min-width:801px) {
+  .intro { padding-block:19px 17px }
+  .bar { min-height:50px }
+  .caption { height:43px }
+  .frame { max-height:clamp(240px,calc(100dvh - 450px),650px) }
+  .verdict { padding-block:12px }
+  .verdict textarea { font-size:14px }
+}
