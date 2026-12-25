@@ -114,7 +114,7 @@ function createRows() {
     const row = document.createElement("button");
     row.className = "row";
     row.title = a.title + " · ID " + a.id;
-    row.innerHTML = (a.pairs.length ? `<img loading="lazy" decoding="async" src="thumb/${a.id}.webp${second?"?v=3":""}" alt="">` :
+    row.innerHTML = (a.pairs.length ? `<img loading="lazy" decoding="async" src="thumb/${a.id}.webp${second?"?v=4":""}" alt="">` :
       `<span class="placeholder">${icon("image")}</span>`) +
       `<span class="name">${esc(a.title)}</span><span class="status"></span>`;
     row.onclick = () => select(a);
@@ -205,7 +205,8 @@ function select(article?: Article, slot?: number, keepMenu = false) {
     `<div class="blank">${icon("image")}<h2>В обеих выгрузках у статьи нет изображений</h2></div>`;
   const focus = a.pairs.find(p => p.slot === slot) ??
     a.pairs.find(p => search.value && normalize(p.path).includes(normalize(search.value))) ??
-    a.pairs.find(filterPair);
+    a.pairs.find(filterPair) ??
+    a.pairs.find(p => approval?.revised.has(keyFor(p)) && decision(p) === "pending");
   if (focus) moveTo(focus.slot);
   else history.replaceState(null, "", "#" + a.id);
   if (!keepMenu) rows.get(a)!.scrollIntoView({block:"nearest"});
@@ -570,7 +571,7 @@ async function init() {
   dataset = catalog.dataset;
   storageKey = "metallik:originals:v1:" + dataset;
   if (second) {
-    const response=await fetch("batch.json?v=3",{cache:"no-cache"});
+    const response=await fetch("batch.json?v=4",{cache:"no-cache"});
     if (!response.ok) throw Error("Не удалось загрузить список новых версий.");
     approval=new Approval(catalog,await response.json());
     all=approval.articles;
