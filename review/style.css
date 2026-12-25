@@ -50,3 +50,9 @@
   .verdict { padding-block:12px }
   .verdict textarea { font-size:14px }
 }
+.revision { font-size:12px; color:#2053ad; background:#eaf2ff; border-radius:5px; padding:4px 8px; white-space:nowrap }
+@media(max-width:620px) {
+  .bar:has(.revision) .dims { display:none }
+  .bar:has(.shared) { flex-wrap:wrap }
+  .bar .revision { font-size:11px; padding:3px 5px }
+}

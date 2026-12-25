@@ -90,6 +90,8 @@ class Approval {
   articles;
   originals;
   keys = new Set;
+  revised = new Set;
+  accepted = new Map;
   key(path) {
     return this.batch.proposed[path].photo;
   }
@@ -136,6 +138,16 @@ class Approval {
         throw Error("В статье нет новых изображений");
       return { ...a, pairs };
     });
+    const accepted = new Set(batch.accepted ?? []);
+    const revised = new Set(batch.revised ?? []);
+    const versions = Object.values(batch.proposed);
+    for (const photo of this.keys) {
+      const copies = versions.filter((v) => v.photo === photo);
+      if (copies.every((v) => accepted.has(v.sha256)))
+        this.accepted.set(photo, { decision: "ok", comment: "" });
+      else if (copies.every((v) => revised.has(v.sha256)))
+        this.revised.add(photo);
+    }
     if (this.originals.some((row) => this.keys.has(row.photoId) && !shown.has(row.path)))
       throw Error("Подготовлены не все копии одного снимка");
     if (shown.size !== Object.keys(batch.proposed).length)
@@ -294,7 +306,7 @@ function readState() {
   try {
     const saved = localStorage.getItem(storageKey);
     if (saved === null) {
-      notes = second ? new Map : new Map(defaults_default.filter((path) => uses.has(path)).map((path) => [path, { decision: "fix", comment: "" }]));
+      notes = approval ? new Map(approval.accepted) : new Map(defaults_default.filter((path) => uses.has(path)).map((path) => [path, { decision: "fix", comment: "" }]));
       return;
     }
     const data = JSON.parse(saved);
@@ -347,7 +359,7 @@ function createRows() {
     const row = document.createElement("button");
     row.className = "row";
     row.title = a.title + " · ID " + a.id;
-    row.innerHTML = (a.pairs.length ? `<img loading="lazy" decoding="async" src="thumb/${a.id}.webp" alt="">` : `<span class="placeholder">${icon("image")}</span>`) + `<span class="name">${esc(a.title)}</span><span class="status"></span>`;
+    row.innerHTML = (a.pairs.length ? `<img loading="lazy" decoding="async" src="thumb/${a.id}.webp${second ? "?v=3" : ""}" alt="">` : `<span class="placeholder">${icon("image")}</span>`) + `<span class="name">${esc(a.title)}</span><span class="status"></span>`;
     row.onclick = () => select(a);
     rows.set(a, row);
     list.append(row);
@@ -620,6 +632,7 @@ function card(p) {
     <div class="bar">
       <h3>${icon(p.slot ? "image" : "cover")}${label(p)}</h3>
       <span class="dims" title="${esc(p.path)}">${p.w} × ${p.h} <span>· ${p.path.split(".").pop().toUpperCase()}</span></span>
+      ${approval?.revised.has(keyFor(p)) ? '<span class="revision">После правок</span>' : ""}
       ${shared}
       <div class="actions">${second ? "" : `<button class="square comment ${comment ? "filled" : ""}" id="comment-${p.slot}" data-comment="${p.slot}" aria-expanded="${!!comment}" title="Комментарий" aria-label="Комментарий">${icon("comment")}</button>`}
       <button class="square" data-view="${split ? "split" : "after"}" aria-label="Увеличить" title="Увеличить">${icon("expand")}</button></div>
@@ -909,7 +922,7 @@ async function init() {
   dataset = catalog.dataset;
   storageKey = "metallik:originals:v1:" + dataset;
   if (second) {
-    const response = await fetch("batch.json");
+    const response = await fetch("batch.json?v=3", { cache: "no-cache" });
     if (!response.ok)
       throw Error("Не удалось загрузить список новых версий.");
     approval = new Approval(catalog, await response.json());

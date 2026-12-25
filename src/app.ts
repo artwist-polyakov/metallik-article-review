@@ -72,7 +72,7 @@ function readState() {
   try {
     const saved = localStorage.getItem(storageKey);
     if (saved === null) {
-      notes = second ? new Map() : new Map(initialPaths.filter(path => uses.has(path)).map(path => [path,{decision:"fix",comment:""}]));
+      notes = approval ? new Map(approval.accepted) : new Map(initialPaths.filter(path => uses.has(path)).map(path => [path,{decision:"fix",comment:""}]));
       return;
     }
     const data: [string, Decision][] = JSON.parse(saved);
@@ -114,7 +114,7 @@ function createRows() {
     const row = document.createElement("button");
     row.className = "row";
     row.title = a.title + " · ID " + a.id;
-    row.innerHTML = (a.pairs.length ? `<img loading="lazy" decoding="async" src="thumb/${a.id}.webp" alt="">` :
+    row.innerHTML = (a.pairs.length ? `<img loading="lazy" decoding="async" src="thumb/${a.id}.webp${second?"?v=3":""}" alt="">` :
       `<span class="placeholder">${icon("image")}</span>`) +
       `<span class="name">${esc(a.title)}</span><span class="status"></span>`;
     row.onclick = () => select(a);
@@ -345,6 +345,7 @@ function card(p: Pair) {
     <div class="bar">
       <h3>${icon(p.slot?"image":"cover")}${label(p)}</h3>
       <span class="dims" title="${esc(p.path)}">${p.w} × ${p.h} <span>· ${p.path.split(".").pop()!.toUpperCase()}</span></span>
+      ${approval?.revised.has(keyFor(p))?'<span class="revision">После правок</span>':""}
       ${shared}
       <div class="actions">${second?"":`<button class="square comment ${comment?"filled":""}" id="comment-${p.slot}" data-comment="${p.slot}" aria-expanded="${!!comment}" title="Комментарий" aria-label="Комментарий">${icon("comment")}</button>`}
       <button class="square" data-view="${split?"split":"after"}" aria-label="Увеличить" title="Увеличить">${icon("expand")}</button></div>
@@ -569,7 +570,7 @@ async function init() {
   dataset = catalog.dataset;
   storageKey = "metallik:originals:v1:" + dataset;
   if (second) {
-    const response=await fetch("batch.json");
+    const response=await fetch("batch.json?v=3",{cache:"no-cache"});
     if (!response.ok) throw Error("Не удалось загрузить список новых версий.");
     approval=new Approval(catalog,await response.json());
     all=approval.articles;

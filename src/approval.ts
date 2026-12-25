@@ -3,13 +3,15 @@ import type { Catalog, Article } from "./model";
 import { report, type Decisions, type References } from "./review";
 
 type Version = {src:string; sha256:string; size:number; photo:string};
-type Batch = {datasetId:string; ids:string[]; initialFix:string[]; duplicates:string[][]; proposed:Record<string,Version>};
+type Batch = {accepted?:string[]; revised?:string[]; datasetId:string; ids:string[]; initialFix:string[]; duplicates:string[][]; proposed:Record<string,Version>};
 export const approvalOptions = [["ok","ОК","check"],["revise","На доработку","edit"]] as const;
 
 export class Approval {
   readonly articles:Article[];
   readonly originals:ReturnType<typeof resolveSelection<ReturnType<typeof report>["files"][number]>>;
   readonly keys=new Set<string>();
+  readonly revised=new Set<string>();
+  readonly accepted:Decisions=new Map();
   key(path:string) {return this.batch.proposed[path].photo;}
   constructor(private catalog:Catalog, private batch:Batch) {
     const refs:References = new Map();
@@ -44,6 +46,15 @@ export class Approval {
       if (!pairs.length) throw Error("В статье нет новых изображений");
       return {...a,pairs};
     });
+    // Предыдущие оценки относятся только к конкретным версиям всех размеров снимка.
+    const accepted=new Set(batch.accepted??[]);
+    const revised=new Set(batch.revised??[]);
+    const versions=Object.values(batch.proposed);
+    for (const photo of this.keys) {
+      const copies=versions.filter(v=>v.photo===photo);
+      if (copies.every(v=>accepted.has(v.sha256))) this.accepted.set(photo,{decision:"ok",comment:""});
+      else if (copies.every(v=>revised.has(v.sha256))) this.revised.add(photo);
+    }
     if (this.originals.some(row=>this.keys.has(row.photoId) && !shown.has(row.path)))
       throw Error("Подготовлены не все копии одного снимка");
     if (shown.size!==Object.keys(batch.proposed).length) throw Error("Не все файлы сопоставлены");
